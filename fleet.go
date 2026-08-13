@@ -75,57 +75,93 @@ func (f *Fleet) worker() {
 			if !ok {
 				return
 			}
-			f.Results <- f.execute(job)
+			result := f.execute(job)
+			select {
+			case f.Results <- result:
+			case <-f.ctx.Done():
+				return
+			}
 		}
 	}
 }
 
+func runGit(ctx context.Context, repoPath string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = repoPath
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		message := strings.TrimSpace(errBuf.String())
+		if message == "" {
+			message = strings.TrimSpace(outBuf.String())
+		}
+		if message != "" {
+			return "", fmt.Errorf("git %s: %w: %s", args[0], err, message)
+		}
+		return "", fmt.Errorf("git %s: %w", args[0], err)
+	}
+	return strings.TrimSpace(outBuf.String()), nil
+}
+
+func pruneGoneBranches(ctx context.Context, repoPath string) (string, error) {
+	if _, err := runGit(ctx, repoPath, "fetch", "-p"); err != nil {
+		return "", err
+	}
+	refs, err := runGit(ctx, repoPath, "for-each-ref", "--format=%(refname:short) %(upstream:track)", "refs/heads")
+	if err != nil {
+		return "", err
+	}
+	var pruned []string
+	for _, line := range strings.Split(refs, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || !strings.HasSuffix(line, "[gone]") {
+			continue
+		}
+		branch := strings.TrimSpace(strings.TrimSuffix(line, "[gone]"))
+		if branch == "" {
+			continue
+		}
+		if _, err := runGit(ctx, repoPath, "branch", "-D", branch); err != nil {
+			return "", err
+		}
+		pruned = append(pruned, branch)
+	}
+	if len(pruned) == 0 {
+		return "Clean", nil
+	}
+	return fmt.Sprintf("Pruned %d branch(es)", len(pruned)), nil
+}
+
 func (f *Fleet) execute(job Job) Result {
-	var cmd *exec.Cmd
-	var customOutput string
+	var output string
+	var err error
 
 	switch job.Type {
 	case SwarmStatus:
-		cmd = exec.CommandContext(f.ctx, "git", "status", "--porcelain")
+		output, err = runGit(f.ctx, job.Path, "status", "--porcelain")
 	case SwarmSync:
-		// --autostash safely protects uncommitted work during the concurrent rebase
-		cmd = exec.CommandContext(f.ctx, "git", "pull", "--rebase", "--autostash")
+		output, err = runGit(f.ctx, job.Path, "pull", "--rebase", "--autostash")
 	case SwarmPrune:
-		// 1. Fetch and prune dead tracking branches natively
-		// 2. We use a bash wrap here to dynamically find and delete 'gone' local branches
-		script := `git fetch -p && git branch -vv | grep ': gone]' | awk '{print $1}' | xargs -r git branch -D`
-		cmd = exec.CommandContext(f.ctx, "sh", "-c", script)
+		output, err = pruneGoneBranches(f.ctx, job.Path)
 	default:
 		return Result{Path: job.Path, Success: false, Err: fmt.Errorf("unknown swarm type")}
 	}
 
-	cmd.Dir = job.Path
-	var outBuf, errBuf bytes.Buffer
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &errBuf
-
-	err := cmd.Run()
-	output := strings.TrimSpace(outBuf.String())
-	if output == "" {
-		output = strings.TrimSpace(errBuf.String())
-	}
-
-	// Format specific outputs for the UI log
+	customOutput := output
 	if job.Type == SwarmStatus {
-		if output != "" {
+		if output == "" && err == nil {
+			customOutput = "Clean"
+		} else if err == nil {
 			customOutput = "Changes pending"
-		} else {
-			customOutput = "Clean"
 		}
-	} else if job.Type == SwarmPrune {
-		if output != "" {
-			customOutput = "Branches pruned"
+	} else if job.Type == SwarmSync {
+		if err == nil {
+			customOutput = "Synced"
 		} else {
-			customOutput = "Clean"
+			customOutput = "Failed"
 		}
-	} else if err == nil {
-		customOutput = "Synced"
-	} else {
+	} else if err != nil {
 		customOutput = "Failed"
 	}
 

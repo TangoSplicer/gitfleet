@@ -4,15 +4,54 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
 
-// Config represents the user's universal settings
+const (
+	configDirMode   os.FileMode = 0o700
+	configFileMode  os.FileMode = 0o600
+	maxWorkersLimit             = 256
+)
+
+// Config represents the user's universal settings.
 type Config struct {
 	DefaultWorkspace string   `yaml:"default_workspace"`
 	IgnoreList       []string `yaml:"ignore_directories"`
 	MaxWorkers       int      `yaml:"max_workers"` // 0 means auto-calculate based on CPU
+}
+
+var defaultIgnoreList = []string{"node_modules", "target", "vendor", ".cache"}
+
+func defaultConfig() Config {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		home = "."
+	}
+	return Config{
+		DefaultWorkspace: filepath.Join(home, "clones"),
+		IgnoreList:       append([]string(nil), defaultIgnoreList...),
+		MaxWorkers:       0,
+	}
+}
+
+func validateConfig(cfg *Config) error {
+	if cfg.DefaultWorkspace == "" {
+		cfg.DefaultWorkspace = defaultConfig().DefaultWorkspace
+	}
+	if cfg.MaxWorkers < 0 || cfg.MaxWorkers > maxWorkersLimit {
+		return fmt.Errorf("max_workers must be between 0 and %d", maxWorkersLimit)
+	}
+	if cfg.IgnoreList == nil {
+		cfg.IgnoreList = append([]string(nil), defaultIgnoreList...)
+	}
+	for _, name := range cfg.IgnoreList {
+		if name == "" || name == "." || name == ".." || filepath.Base(name) != name || strings.ContainsAny(name, `/\\`) {
+			return fmt.Errorf("ignore_directories entries must be simple directory names: %q", name)
+		}
+	}
+	return nil
 }
 
 // LoadConfig fetches settings from the OS-aware config directory.
@@ -25,46 +64,37 @@ func LoadConfig() (Config, error) {
 	appConfigDir := filepath.Join(configDir, "gitfleet")
 	configPath := filepath.Join(appConfigDir, "config.yaml")
 
-	if _, err := os.Stat(configPath); os.IsNotExist(err) {
-		err := os.MkdirAll(appConfigDir, 0755)
+	if _, err := os.Stat(configPath); err != nil {
+		if !os.IsNotExist(err) {
+			return Config{}, fmt.Errorf("could not inspect config file: %w", err)
+		}
+		if err := os.MkdirAll(appConfigDir, configDirMode); err != nil {
+			return Config{}, fmt.Errorf("could not create config directory: %w", err)
+		}
+		if err := os.Chmod(appConfigDir, configDirMode); err != nil {
+			return Config{}, fmt.Errorf("could not protect config directory: %w", err)
+		}
+		cfg := defaultConfig()
+		data, err := yaml.Marshal(&cfg)
 		if err != nil {
-			return Config{}, err
+			return Config{}, fmt.Errorf("could not encode default config: %w", err)
 		}
-
-		home, _ := os.UserHomeDir()
-		defaultCfg := Config{
-			DefaultWorkspace: filepath.Join(home, "clones"),
-			IgnoreList:       []string{"node_modules", "target", "vendor", ".cache"},
-			MaxWorkers:       0, // Auto-detect
+		if err := os.WriteFile(configPath, data, configFileMode); err != nil {
+			return Config{}, fmt.Errorf("could not write default config: %w", err)
 		}
-
-		data, err := yaml.Marshal(&defaultCfg)
-		if err != nil {
-			return Config{}, err
-		}
-
-		err = os.WriteFile(configPath, data, 0644)
-		if err != nil {
-			return Config{}, err
-		}
-		return defaultCfg, nil
+		return cfg, nil
 	}
 
 	data, err := os.ReadFile(configPath)
 	if err != nil {
-		return Config{}, err
+		return Config{}, fmt.Errorf("could not read config: %w", err)
 	}
-
 	var cfg Config
-	err = yaml.Unmarshal(data, &cfg)
-	if err != nil {
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		return Config{}, fmt.Errorf("could not parse config: %w", err)
+	}
+	if err := validateConfig(&cfg); err != nil {
 		return Config{}, err
 	}
-
-	if cfg.DefaultWorkspace == "" {
-		home, _ := os.UserHomeDir()
-		cfg.DefaultWorkspace = filepath.Join(home, "clones")
-	}
-
 	return cfg, nil
 }
